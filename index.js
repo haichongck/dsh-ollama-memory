@@ -23,7 +23,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import os from 'node:os';
 
@@ -62,12 +62,27 @@ export const Config = z.object({
   coreWarnRatio: z.number().default(0.8).volatile(),
   /** 检索时间衰减的半衰期（天）：越旧权重越低。 */
   timeDecayDays: z.number().default(180).volatile(),
+  /** 全局指令文件（~/.dsh/AGENTS.md）路径与字节上限；超过只告警、不自动改写。 */
+  globalAgentsPath: z.string().default('~/.dsh/AGENTS.md').volatile(),
+  globalAgentsMaxBytes: z.natural().default(4096).volatile(),
+  /** 工作区指令文件字节上限；路径留空则自动枚举 workspaceRegistry 的工作区。 */
+  workspaceAgentsPath: z.string().default('').volatile(),
+  workspaceAgentsMaxBytes: z.natural().default(1024).volatile(),
 });
 
 function expandPath(p) {
   if (p.startsWith('~')) return join(os.homedir(), p.slice(1));
   return p;
 }
+
+/**
+ * 配置读取兜底：config 未注入默认值（字段是 .volatile()，或由宿主直接传 {}）时，
+ * 不能把 undefined 传下去——否则 expandPath(undefined) 直接崩在加载期。
+ * 这里统一「非预期类型/空值就回落默认」，保证插件一定能激活。
+ */
+function str(v, d) { return typeof v === 'string' && v ? v : d; }
+function num(v, d) { return Number.isFinite(v) ? v : d; }
+function nat(v, d) { return Number.isFinite(v) && v >= 0 ? Math.floor(v) : d; }
 
 /**
  * 调 Ollama 原生嵌入接口。
@@ -244,20 +259,27 @@ function migrate(db) {
  * @param config - 已由 {@link Config} 校验并填充默认值的配置。
  */
 export function apply(ctx, config) {
-  const dbPath = expandPath(config.dbPath);
+  // 宿主没注入默认值时（.volatile() 字段 + config:{}）也要能加载：全部走兜底。
+  const dbPath = expandPath(str(config.dbPath, '~/.dsh/ollama-memory/memory.db'));
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   migrate(db);
 
-  const baseUrl = config.ollamaUrl;
-  const model = config.embedModel;
-  const defaultTopN = config.topN ?? 5;
-  const corePath = expandPath(config.corePath);
-  const coreMaxBytes = config.coreMaxBytes ?? 1024;
-  const maxMemories = Math.max(1, config.maxMemories ?? 2000);
-  const dedupThreshold = Math.min(1, Math.max(0, config.dedupThreshold ?? 0.95));
-  const coreWarnRatio = Math.min(1, Math.max(0, config.coreWarnRatio ?? 0.8));
-  const halfLifeDays = Math.max(1, config.timeDecayDays ?? 180);
+  const baseUrl = str(config.ollamaUrl, 'http://127.0.0.1:11434');
+  const model = str(config.embedModel, 'qwen3-embedding:0.6b');
+  const defaultTopN = nat(config.topN, 5);
+  const corePath = expandPath(str(config.corePath, '~/.dsh/ollama-memory/memory.md'));
+  const coreMaxBytes = nat(config.coreMaxBytes, 1024);
+  const maxMemories = Math.max(1, nat(config.maxMemories, 2000));
+  const dedupThreshold = Math.min(1, Math.max(0, num(config.dedupThreshold, 0.95)));
+  const coreWarnRatio = Math.min(1, Math.max(0, num(config.coreWarnRatio, 0.8)));
+  const halfLifeDays = Math.max(1, num(config.timeDecayDays, 180));
+  const globalAgentsPath = expandPath(str(config.globalAgentsPath, '~/.dsh/AGENTS.md'));
+  const globalAgentsMaxBytes = nat(config.globalAgentsMaxBytes, 4096);
+  const workspaceAgentsMaxBytes = nat(config.workspaceAgentsMaxBytes, 1024);
+  if (!config.dbPath || !config.ollamaUrl) {
+    ctx.logger?.warn?.(`[${name}] 宿主未注入插件配置默认值，已回落内置默认（dbPath=${dbPath}）。`);
+  }
 
   const disposers = [];
 
@@ -277,6 +299,101 @@ export function apply(ctx, config) {
     const pct = Math.round((bytes / coreMaxBytes) * 100);
     return `⚠️ 核心记忆已用 ${String(bytes)}/${String(coreMaxBytes)} 字节（${String(pct)}%）。` +
       '建议用 memory_core_get 看一遍，把仍有效的核心事实蒸馏压缩后整体覆盖；细节请挪到 memory_save。';
+  }
+
+  /**
+   * 指令文件预算：只测不改。限额由主人定（全局 4K / 工作区 1K / 核心 1K）。
+   * 超限不自动改写——压缩要语义判断，插件里没有 LLM；改为每轮把告警塞进系统提示，
+   * 让当轮的模型自己蒸馏（与核心记忆「超限拒写」同一个思路）。
+   */
+
+  /**
+   * 工作区 AGENTS.md 的候选路径，懒解析（每次检查时才算，服务此时已就绪）：
+   *   ① 显式配置优先；
+   *   ② 否则枚举 workspaceRegistry 里的每个工作区；
+   *   ③ 再兜底进程 cwd。
+   * 注意：workingDirectory.defaultDirectory 是「部署兜底目录」，实测就是宿主 cwd，
+   * 不是会话工作区，不能拿它当工作区。
+   */
+  function workspaceCandidates() {
+    const cfg = str(config.workspaceAgentsPath, '').trim();
+    if (cfg) return [expandPath(cfg)];
+    const out = [];
+    try {
+      for (const w of ctx.get?.('workspaceRegistry')?.list?.() ?? []) {
+        if (w?.path) out.push(join(w.path, 'AGENTS.md'));
+      }
+    }
+    catch {
+      // 注册表不可用时走兜底
+    }
+    // 进程 cwd 兜底：只在真有 AGENTS.md 时才纳入，避免报一条 0 字节的幽灵项
+    const cwdFile = join(process.cwd(), 'AGENTS.md');
+    try {
+      if (existsSync(cwdFile)) out.push(cwdFile);
+    }
+    catch {
+      // 探测失败就跳过这条兜底
+    }
+    return [...new Set(out)];
+  }
+
+  /** 本次快照要查的全部文件；工作区可能有多个，逐个列出。 */
+  function budgetTargets() {
+    const targets = [
+      { label: '全局 AGENTS.md', path: globalAgentsPath, maxBytes: globalAgentsMaxBytes },
+      { label: '核心记忆 memory.md', path: corePath, maxBytes: coreMaxBytes },
+    ];
+    const seen = new Set();
+    let wsIndex = 0;
+    for (const p of workspaceCandidates()) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      wsIndex += 1;
+      // 多个工作区时加序号区分；完整路径仍在 items[].path 里
+      targets.push({
+        label: wsIndex > 1 ? `工作区 AGENTS.md #${String(wsIndex)}` : '工作区 AGENTS.md',
+        path: p,
+        maxBytes: workspaceAgentsMaxBytes,
+      });
+    }
+    return targets;
+  }
+
+  /** 单个文件的预算行；读不到就按 0 字节、不超限处理。 */
+  function budgetRow(file) {
+    let bytes = 0;
+    try {
+      bytes = Buffer.byteLength(readFileSync(file.path, 'utf8'), 'utf8');
+    }
+    catch {
+      bytes = 0;
+    }
+    return {
+      label: file.label,
+      path: file.path,
+      bytes,
+      maxBytes: file.maxBytes,
+      over: Math.max(0, bytes - file.maxBytes),
+      ratio: file.maxBytes ? Number((bytes / file.maxBytes).toFixed(3)) : 0,
+    };
+  }
+
+  /** 全部在管文件的预算快照。 */
+  function budgetSnapshot() {
+    const items = budgetTargets().map(budgetRow);
+    return { ok: true, items, overCount: items.filter((it) => it.over > 0).length };
+  }
+
+  /** 超限告警文案；一切正常时返回空串（保持系统提示前缀稳定、不破坏缓存）。 */
+  function budgetWarning(snapshot) {
+    const bad = snapshot.items.filter((it) => it.over > 0);
+    if (bad.length === 0) return '';
+    const lines = bad
+      .map((it) => `- ${it.label}（${it.path}）：${String(it.bytes)}/${String(it.maxBytes)} 字节，超 ${String(it.over)}`)
+      .join('\n');
+    return `\n## ⚠️ 指令文件超预算\n${lines}\n请先蒸馏再写回（压缩需要语义判断，只能由模型来做）：` +
+      '删冗余措辞、合并同类条目，事实一条都别丢。\n';
   }
 
   /** 容量治理：活跃条数超过上限时，把最旧的活跃条目标记为归档（不物删）。 */
@@ -305,6 +422,31 @@ export function apply(ctx, config) {
       return `\n## 长期核心记忆\n以下是关于用户的长期核心事实，始终适用：\n${trimmed}\n`;
     },
   }));
+
+  // ---------- 指令文件预算：只在超限时输出告警（正常为空串，前缀稳定） ----------
+  disposers.push(ctx.systemPrompt.section({
+    name: 'ollama-memory-budget',
+    order: 1001,
+    text: () => budgetWarning(budgetSnapshot()),
+  }));
+
+  // 离线哨兵：每 15 分钟复查一次，仅在「超限状态发生变化」时记一条日志，
+  // 避免日志刷屏；真正驱动蒸馏的是上面那段系统提示。
+  let lastOver = null;
+  const budgetTimer = setInterval(() => {
+    try {
+      const snap = budgetSnapshot();
+      const cur = snap.overCount > 0;
+      if (lastOver !== null && lastOver !== cur) {
+        ctx.logger?.warn?.(`[${name}] 指令文件预算状态变化：超限 ${String(snap.overCount)} 份（${snap.items.map((it) => `${it.label} ${String(it.bytes)}/${String(it.maxBytes)}`).join('、')}）。`);
+      }
+      lastOver = cur;
+    }
+    catch {
+      // 监测失败不拖垮宿主
+    }
+  }, 15 * 60 * 1000);
+  budgetTimer.unref?.();
 
   // ---------- memory_core_get ----------
   disposers.push(ctx.tools.register(defineTool({
@@ -805,7 +947,51 @@ export function apply(ctx, config) {
     },
   })));
 
+  // ---------- memory_budget ----------
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'memory_budget',
+    description:
+      '指令文件体积预算（只读监测，不自动改写）：同时返回全局 ~/.dsh/AGENTS.md（上限 4096 B）、' +
+      '当前工作区 AGENTS.md（上限 1024 B）与核心记忆 memory.md（上限 1024 B）的字节数、余量与是否超限。' +
+      '超限时插件会每轮在系统提示里告警，需由模型蒸馏后写回（压缩要语义判断，插件做不了）。',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          overCount: { type: 'number' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                label: { type: 'string' },
+                path: { type: 'string' },
+                bytes: { type: 'number' },
+                maxBytes: { type: 'number' },
+                over: { type: 'number' },
+                ratio: { type: 'number' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, value) => textBlock(
+        value.items.map((it) => `${it.over > 0 ? '❌' : '✅'} ${it.label}：${String(it.bytes)}/${String(it.maxBytes)} B（${String(Math.round(it.ratio * 100))}%）${it.over > 0 ? `，超 ${String(it.over)}` : ''}`).join('\n')
+      ),
+    },
+    timeoutMs: 30_000,
+    isConcurrencySafe: () => true,
+    async execute() {
+      return budgetSnapshot();
+    },
+  })));
+
   return () => {
+    clearInterval(budgetTimer);
     for (const dispose of disposers) {
       try {
         dispose();
