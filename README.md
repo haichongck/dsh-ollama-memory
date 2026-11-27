@@ -23,7 +23,19 @@
 - 容量治理：活跃条目超上限自动归档最旧的
 - 产物过时检测：记忆内容里的文件路径被改动/删除时，检索结果标注 `stale`
 
-**工具面**：`memory_save / memory_search / memory_list / memory_supersede / memory_delete / memory_core_get / memory_core_set`
+**指令文件体积哨兵（v1.2）**
+
+盯住三份「每轮都注入」的指令文件，超预算只告警、不擅自改写（压缩需要语义判断，得由模型来做）：
+
+| 文件 | 默认上限 |
+|---|---|
+| `~/.dsh/AGENTS.md`（全局） | 4096 B |
+| `<工作区>/AGENTS.md` | 1024 B |
+| 核心记忆 `memory.md` | 1024 B |
+
+平时系统提示里**什么都不多出来**（前缀稳定、不破坏缓存）；一旦超限，每轮都会出现告警段，提示先蒸馏再写回。另有 `memory_budget` 工具可随时查字节数/余量，以及一个每 15 分钟复查的离线哨兵（状态变化时记一条日志）。
+
+**工具面**：`memory_save / memory_search / memory_list / memory_supersede / memory_delete / memory_core_get / memory_core_set / memory_budget`
 
 ### 依赖
 
@@ -52,6 +64,8 @@ dsh plugin --profile <p> add npm:dsh-ollama-memory
 | `dedupThreshold` | 0.95 | 存入去重余弦阈值 |
 | `coreWarnRatio` | 0.8 | 核心记忆水位告警线 |
 | `timeDecayDays` | 180 | 检索时间衰减半衰期（天） |
+| `globalAgentsPath` / `globalAgentsMaxBytes` | `~/.dsh/AGENTS.md` / `4096` | 全局指令文件路径与字节上限 |
+| `workspaceAgentsPath` / `workspaceAgentsMaxBytes` | 留空则自动枚举工作区 / `1024` | 工作区指令文件路径与字节上限 |
 
 Ollama 不可用时所有工具返回 `{ok:false, error}` 并说明原因，不影响会话本身。
 
@@ -59,4 +73,4 @@ MIT License.
 
 ## English
 
-Two-layer long-term memory for DeepSeek Harness, fully local: a small **core memory** file (always injected into the system prompt, byte-capped) plus a **SQLite vector store** embedded by a local Ollama model. Retrieval ranks by cosine × time-decay × kind-weight (`constraint`/`decision` weighted higher). Includes save-time dedup, supersede semantics (new entry retires the old one), capacity governance (archive oldest over limit) and stale-file detection in memory contents. Requires Ollama with an embedding model (default `qwen3-embedding:0.6b`) and Node ≥ 22.5. All settings are editable on the plugin card after install. MIT licensed.
+Two-layer long-term memory for DeepSeek Harness, fully local: a small **core memory** file (always injected into the system prompt, byte-capped) plus a **SQLite vector store** embedded by a local Ollama model. Retrieval ranks by cosine × time-decay × kind-weight (`constraint`/`decision` weighted higher). Includes save-time dedup, supersede semantics (new entry retires the old one), capacity governance (archive oldest over limit), stale-file detection in memory contents, and an **instruction-file budget sentinel** that watches global/workspace `AGENTS.md` and the core memory against configurable byte caps and raises a per-turn warning only when one is exceeded. Requires Ollama with an embedding model (default `qwen3-embedding:0.6b`) and Node ≥ 22.5. All settings are editable on the plugin card after install. MIT licensed.
