@@ -1,5 +1,10 @@
 # dsh-ollama-memory
 
+[![npm](https://img.shields.io/npm/v/@haichongck/dsh-ollama-memory.svg)](https://www.npmjs.com/package/@haichongck/dsh-ollama-memory)
+[![listed in awesome-dsh-plugins](https://img.shields.io/badge/awesome--dsh--plugins-listed-2f6bff)](https://github.com/dshworks/awesome-dsh-plugins)
+[![verified against dsh 0.2.2-rc.5](https://img.shields.io/badge/verified%20against-0.2.2--rc.5-22c55e)](https://github.com/dshworks/awesome-dsh-plugins/blob/main/data/plugins.json)
+[![license](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
+
 [中文](#中文) · [English](#english)
 
 ## 中文
@@ -72,5 +77,8 @@ Ollama 不可用时所有工具返回 `{ok:false, error}` 并说明原因，不�
 MIT License.
 
 ## English
+
+> Listed in the [awesome-dsh-plugins](https://github.com/dshworks/awesome-dsh-plugins) registry (row `dsh-ollama-memory`, verified against dsh `0.2.2-rc.5`).
+
 
 Two-layer long-term memory for DeepSeek Harness, fully local: a small **core memory** file (always injected into the system prompt, byte-capped) plus a **SQLite vector store** embedded by a local Ollama model. Retrieval ranks by cosine × time-decay × kind-weight (`constraint`/`decision` weighted higher). Includes save-time dedup, supersede semantics (new entry retires the old one), capacity governance (archive oldest over limit), stale-file detection in memory contents, and an **instruction-file budget sentinel** that watches global/workspace `AGENTS.md` and the core memory against configurable byte caps and raises a per-turn warning only when one is exceeded. Requires Ollama with an embedding model (default `qwen3-embedding:0.6b`) and Node ≥ 22.5. All settings are editable on the plugin card after install. MIT licensed.
