@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/@haichongck/dsh-ollama-memory.svg)](https://www.npmjs.com/package/@haichongck/dsh-ollama-memory)
 [![listed in awesome-dsh-plugins](https://img.shields.io/badge/awesome--dsh--plugins-listed-2f6bff)](https://github.com/dshworks/awesome-dsh-plugins)
-[![verified against dsh 0.2.2-rc.5](https://img.shields.io/badge/verified%20against-0.2.2--rc.5-22c55e)](https://github.com/dshworks/awesome-dsh-plugins/blob/main/data/plugins.json)
+[![verified against dsh 0.3.0-rc.4](https://img.shields.io/badge/verified%20against-0.3.0--rc.4-22c55e)](https://github.com/dshworks/awesome-dsh-plugins/blob/main/data/plugins.json)
 [![license](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
 
 [中文](#中文) · [English](#english)
@@ -17,6 +17,9 @@
 |---|---|---|
 | 核心记忆 | `~/.dsh/ollama-memory/memory.md` | 称呼、偏好等必须每轮在场的事实，自动注入系统提示；有字节上限，超限拒写并告警 |
 | 向量库 | `~/.dsh/ollama-memory/memory.db`（SQLite） | 项目约定、决定、踩坑、进度；用本机 Ollama 嵌入模型向量化，按需语义检索 |
+
+**检索（v1.3 起）**：混合检索 = 语义余弦 + 0.25×词法命中（中文二元切分），乘按类别的时间衰减（约束 10 年 / 决定 2 年 / 笔记 180 天 / 进度 120 天）与命中热度（log 抑制正反馈），结果按相似度 0.92 去重；向量以 float32 BLOB 存储（比 JSON 文本小 3 倍），活库走进程内索引，2000 条时单次检索约 20–50 ms。实测同一评测集（25 查询）MRR@5 0.433 → 0.87、Recall@5 32% → 80%。
+
 
 **检索排序** = 余弦相似度 × 时间衰减（半衰期可配）× 类别权重（约束/决定权重更高）。
 

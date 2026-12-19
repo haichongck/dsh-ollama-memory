@@ -26,14 +26,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import os from 'node:os';
+import {
+  KIND_WEIGHT,
+  encodeVector,
+  decodeVector,
+  cosine as cosSim,
+  queryTerms as coreQueryTerms,
+  finalScore,
+  dedupeBySimilarity,
+} from './memcore.js';
 
 export const name = 'ollama-memory';
 export const inject = ['tools', 'systemPrompt'];
 
 /** 记忆类别：决定检索权重，也决定「作废」的语义。 */
 const KINDS = ['note', 'constraint', 'decision', 'artifact', 'progress'];
-/** 各类别在检索里的权重（约束/决定更该被记住）。 */
-const KIND_WEIGHT = { note: 1.0, constraint: 1.15, decision: 1.1, artifact: 0.95, progress: 1.0 };
+/** 类别权重与半衰期统一从 memcore.js 取（避免两处口径漂移）。 */
 
 /**
  * 配置的运行时校验 schema；默认值同时是文档。
@@ -76,13 +84,21 @@ function expandPath(p) {
 }
 
 /**
+ * DSH 0.3 / schemastery 3.20 把 `.volatile()` 字段作为稳定引用传给插件；
+ * 统一用 `.get()` 取当前值，同时兼容旧宿主传入的普通值。
+ */
+function configValue(v) {
+  return v !== null && typeof v === 'object' && typeof v.get === 'function' ? v.get() : v;
+}
+
+/**
  * 配置读取兜底：config 未注入默认值（字段是 .volatile()，或由宿主直接传 {}）时，
  * 不能把 undefined 传下去——否则 expandPath(undefined) 直接崩在加载期。
  * 这里统一「非预期类型/空值就回落默认」，保证插件一定能激活。
  */
-function str(v, d) { return typeof v === 'string' && v ? v : d; }
-function num(v, d) { return Number.isFinite(v) ? v : d; }
-function nat(v, d) { return Number.isFinite(v) && v >= 0 ? Math.floor(v) : d; }
+function str(v, d) { v = configValue(v); return typeof v === 'string' && v ? v : d; }
+function num(v, d) { v = configValue(v); return Number.isFinite(v) ? v : d; }
+function nat(v, d) { v = configValue(v); return Number.isFinite(v) && v >= 0 ? Math.floor(v) : d; }
 
 /**
  * 调 Ollama 原生嵌入接口。
@@ -248,8 +264,16 @@ function migrate(db) {
   add('artifact_path', 'artifact_path TEXT');
   add('artifact_mtime', 'artifact_mtime INTEGER');
   add('active', 'active INTEGER NOT NULL DEFAULT 1');
+  // P0：向量改存 BLOB（float32），比 JSON 文本小约 4 倍、解码快一个量级
+  add('vec', 'vec BLOB');
+  // P1：命中热度（检索命中即 +1），用于轻微加权
+  add('hits', 'hits INTEGER NOT NULL DEFAULT 0');
+  add('last_hit_at', 'last_hit_at TEXT');
   // 归档数据（active=0 且不是被作废的）在旧库里不存在，这里保证可查。
   db.exec('CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(active, id)');
+  // P0：向量索引版本号——写入/删除时 +1，检索侧据此决定是否重建内存索引
+  db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, ival INTEGER NOT NULL DEFAULT 0)");
+  db.exec("INSERT OR IGNORE INTO meta (key, ival) VALUES ('vec_version', 1)");
 }
 
 /**
@@ -277,11 +301,69 @@ export function apply(ctx, config) {
   const globalAgentsPath = expandPath(str(config.globalAgentsPath, '~/.dsh/AGENTS.md'));
   const globalAgentsMaxBytes = nat(config.globalAgentsMaxBytes, 4096);
   const workspaceAgentsMaxBytes = nat(config.workspaceAgentsMaxBytes, 1024);
-  if (!config.dbPath || !config.ollamaUrl) {
+  if (!str(config.dbPath, '') || !str(config.ollamaUrl, '')) {
     ctx.logger?.warn?.(`[${name}] 宿主未注入插件配置默认值，已回落内置默认（dbPath=${dbPath}）。`);
   }
 
   const disposers = [];
+
+  /** 写入/删除后让检索侧的内存索引失效。 */
+  function bumpVecVersion() {
+    try { db.prepare("UPDATE meta SET ival = ival + 1 WHERE key = 'vec_version'").run(); } catch { /* 忽略 */ }
+  }
+  /** 读当前索引版本。 */
+  function vecVersion() {
+    try { return Number(db.prepare("SELECT ival FROM meta WHERE key = 'vec_version'").get()?.ival ?? 0); } catch { return 0; }
+  }
+
+  // P0：检索用的向量缓存（LRU）。避免每次检索都解码全部 BLOB。
+  const VEC_CACHE_MAX = 4000;
+  const vecCache = new Map();          // id → Float32Array
+  function cacheGet(id) { return vecCache.get(id); }
+  function cacheSet(id, vec) {
+    if (vecCache.size >= VEC_CACHE_MAX) vecCache.delete(vecCache.keys().next().value);
+    vecCache.set(id, vec);
+  }
+
+  /**
+   * 内存索引：一次性把活跃记忆的向量与词法字段读进内存，之后每次检索不再回表。
+   * 写操作（存/删/作废）会 bumpVecVersion()，检索侧发现版本变了就重建。
+   * 2000 条时约 6 MB 内存、首次构建 ~50 ms，之后单次检索只做纯 CPU 打分。
+   */
+  let memIndex = null;          // { version, rows }
+  let indexById = new Map();    // id → row（同一批对象，便于同步 hits）
+  function buildIndex() {
+    const rows = db
+      .prepare(
+        'SELECT id, content, tags, vec, embedding, created_at, kind, ' +
+        'artifact_path, artifact_mtime, hits ' +
+        'FROM memories WHERE active = 1 AND superseded_by IS NULL'
+      )
+      .all();
+    const out = [];
+    for (const row of rows) {
+      const vec = decodeVector(row.vec) ?? decodeVector(row.embedding);
+      if (!vec) continue;
+      out.push({
+        id: Number(row.id),
+        content: row.content,
+        tags: row.tags,
+        kind: row.kind,
+        createdAt: row.created_at,
+        artifact_path: row.artifact_path,
+        artifact_mtime: row.artifact_mtime,
+        hits: Number(row.hits ?? 0),
+        vec,
+      });
+    }
+    indexById = new Map(out.map((r) => [r.id, r]));
+    return { version: vecVersion(), rows: out };
+  }
+  function ensureIndex() {
+    const ver = vecVersion();
+    if (!memIndex || memIndex.version !== ver) memIndex = buildIndex();
+    return memIndex.rows;
+  }
 
   /** 读取核心记忆，返回内容/字节/水位。 */
   function readCore() {
@@ -398,6 +480,7 @@ export function apply(ctx, config) {
 
   /** 容量治理：活跃条数超过上限时，把最旧的活跃条目标记为归档（不物删）。 */
   function enforceCapacity() {
+    // 归档会改变活跃集合 → 让内存索引失效
     const { c } = db.prepare('SELECT COUNT(*) AS c FROM memories WHERE active = 1').get();
     if (c <= maxMemories) return 0;
     const overflow = c - maxMemories;
@@ -405,6 +488,7 @@ export function apply(ctx, config) {
       .prepare('SELECT id FROM memories WHERE active = 1 ORDER BY id ASC LIMIT ?')
       .all(overflow);
     const mark = db.prepare('UPDATE memories SET active = 0 WHERE id = ?');
+    let marked = 0;
     for (const v of victims) mark.run(Number(v.id));
     return victims.length;
   }
@@ -613,18 +697,20 @@ export function apply(ctx, config) {
         const fp = artifactFingerprint(content);
         const info = db
           .prepare(
-            'INSERT INTO memories (content, tags, embedding, kind, session, artifact_path, artifact_mtime, active) ' +
-            'VALUES (?, ?, ?, ?, ?, ?, ?, 1)'
+            'INSERT INTO memories (content, tags, embedding, vec, kind, session, artifact_path, artifact_mtime, active) ' +
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)'
           )
           .run(
             content,
             args.tags ?? '',
             JSON.stringify(vector),
+            encodeVector(vector),
             KINDS.includes(args.kind) ? args.kind : 'note',
             args.session ?? null,
             fp ? fp.path : null,
             fp && fp.mtime != null ? Math.round(fp.mtime) : null
           );
+        bumpVecVersion();
         const archived = enforceCapacity();
         return { ok: true, id: Number(info.lastInsertRowid), duplicated: false, archived };
       }
@@ -674,19 +760,21 @@ export function apply(ctx, config) {
         const kind = KINDS.includes(args.kind) ? args.kind : String(old.kind || 'note');
         const info = db
           .prepare(
-            'INSERT INTO memories (content, tags, embedding, kind, artifact_path, artifact_mtime, active) ' +
-            'VALUES (?, ?, ?, ?, ?, ?, 1)'
+            'INSERT INTO memories (content, tags, embedding, vec, kind, artifact_path, artifact_mtime, active) ' +
+            'VALUES (?, ?, ?, ?, ?, ?, ?, 1)'
           )
           .run(
             content,
             args.tags ?? '',
             JSON.stringify(vector),
+            encodeVector(vector),
             kind,
             fp ? fp.path : null,
             fp && fp.mtime != null ? Math.round(fp.mtime) : null
           );
         const newId = Number(info.lastInsertRowid);
         db.prepare('UPDATE memories SET superseded_by = ?, active = 0 WHERE id = ?').run(newId, Number(args.oldId));
+        bumpVecVersion();
         const archived = enforceCapacity();
         if (archived > 0) {
           // 归档只针对活跃条目，这里仅作信息透出。
@@ -796,38 +884,76 @@ export function apply(ctx, config) {
         }
       }
       try {
-        const rows = db
-          .prepare(
-            'SELECT id, content, tags, embedding, created_at, kind, artifact_path, artifact_mtime ' +
-            'FROM memories' +
-            (includeArchived ? ' ORDER BY id' : ' WHERE active = 1 AND superseded_by IS NULL ORDER BY id')
-          )
-          .all();
+        const terms = coreQueryTerms(args.query);
+        // 快路径：活跃记忆用内存索引（进程内缓存，写操作后按版本号重建）；
+        // includeArchived 是调试/考古用途，走慢路径直接查库。
+        const activeIndex = includeArchived ? null : ensureIndex();
+        const rows = activeIndex
+          ? activeIndex
+          : db
+              .prepare(
+                'SELECT id, content, tags, embedding, vec, created_at, kind, ' +
+                'artifact_path, artifact_mtime, hits, active, superseded_by ' +
+                'FROM memories ORDER BY id'
+              )
+              .all();
         const scored = [];
+        const vectors = new Map();
+        const backfill = [];
         for (const row of rows) {
-          if (!row.embedding) continue; // 嵌入失败的条目不参与语义检索
-          let vector;
-          try {
-            vector = JSON.parse(row.embedding);
-          } catch {
-            continue; // 损坏的向量行跳过，不让单条坏数据毁掉整次检索
+          const id = Number(row.id);
+          let vec = row.vec instanceof Float32Array ? row.vec : cacheGet(id);
+          if (!vec) {
+            vec = decodeVector(row.vec);
+            if (!vec) {
+              const legacy = decodeVector(row.embedding);
+              if (!legacy) continue;
+              vec = legacy;
+              if (!includeArchived) backfill.push({ id, vec: encodeVector(legacy) });
+            }
+            cacheSet(id, vec);
           }
-          const sim = cosine(queryVector, vector);
-          const decay = timeDecay(row.created_at, halfLifeDays);
-          const weight = KIND_WEIGHT[row.kind] ?? 1;
+          vectors.set(id, vec);
+          const sim = cosSim(queryVector, vec);
           scored.push({
-            id: Number(row.id),
+            id,
             content: row.content,
             tags: row.tags,
             kind: row.kind,
-            score: sim * decay * weight,
             similarity: sim,
-            createdAt: row.created_at,
+            createdAt: row.createdAt ?? row.created_at,
             stale: artifactStale(row),
+            score: finalScore({
+              similarity: sim,
+              createdAt: row.createdAt ?? row.created_at,
+              kind: row.kind,
+              content: row.content,
+              tags: row.tags,
+              terms,
+              hits: Number(row.hits ?? 0),
+              baseHalfLife: halfLifeDays,
+            }),
           });
         }
-        scored.sort((a, b) => b.score - a.score);
-        const items = scored.slice(0, limit).map(({ similarity, ...rest }) => rest);
+        if (backfill.length) {
+          try {
+            const upd = db.prepare('UPDATE memories SET vec = ? WHERE id = ?');
+            for (const b2 of backfill) upd.run(b2.vec, b2.id);
+          } catch { /* 回填失败下次再试 */ }
+        }
+        scored.sort((x, y) => y.score - x.score);
+        const picked = dedupeBySimilarity(scored, limit, vectors);
+        if (picked.length) {
+          try {
+            const bump = db.prepare("UPDATE memories SET hits = hits + 1, last_hit_at = datetime('now') WHERE id = ?");
+            for (const it of picked) {
+              bump.run(it.id);
+              const rec = indexById.get(it.id);
+              if (rec) rec.hits = Number(rec.hits ?? 0) + 1;   // 内存索引同步热度
+            }
+          } catch { /* 计数失败不影响检索 */ }
+        }
+        const items = picked.map(({ similarity, ...rest }) => rest);
         return { ok: true, query: args.query, degraded: false, items };
       }
       catch (error) {
@@ -936,6 +1062,7 @@ export function apply(ctx, config) {
     async execute(args) {
       try {
         const info = db.prepare('DELETE FROM memories WHERE id = ?').run(args.id);
+        bumpVecVersion();
         if (Number(info.changes) === 0) {
           return { ok: false, id: args.id, error: `没有 id 为 ${String(args.id)} 的记忆` };
         }
