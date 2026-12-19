@@ -61,7 +61,7 @@ export const Config = z.object({
   /** 核心记忆文件路径，~ 展开为用户主目录。 */
   corePath: z.string().default('~/.dsh/ollama-memory/memory.md').volatile(),
   /** 核心记忆文件字节上限，超过拒写。 */
-  coreMaxBytes: z.natural().default(1024).volatile(),
+  coreMaxBytes: z.natural().default(2048).volatile(),
   /** 活跃记忆条数上限；超出时把最旧的活跃条目标记为归档（active=0）。 */
   maxMemories: z.natural().default(2000).volatile(),
   /** 存入去重阈值：与既有条目的最高余弦 ≥ 该值就视为同一件事。 */
@@ -293,7 +293,7 @@ export function apply(ctx, config) {
   const model = str(config.embedModel, 'qwen3-embedding:0.6b');
   const defaultTopN = nat(config.topN, 5);
   const corePath = expandPath(str(config.corePath, '~/.dsh/ollama-memory/memory.md'));
-  const coreMaxBytes = nat(config.coreMaxBytes, 1024);
+  const coreMaxBytes = nat(config.coreMaxBytes, 2048);
   const maxMemories = Math.max(1, nat(config.maxMemories, 2000));
   const dedupThreshold = Math.min(1, Math.max(0, num(config.dedupThreshold, 0.95)));
   const coreWarnRatio = Math.min(1, Math.max(0, num(config.coreWarnRatio, 0.8)));
@@ -1079,7 +1079,7 @@ export function apply(ctx, config) {
     name: 'memory_budget',
     description:
       '指令文件体积预算（只读监测，不自动改写）：同时返回全局 ~/.dsh/AGENTS.md（上限 4096 B）、' +
-      '当前工作区 AGENTS.md（上限 1024 B）与核心记忆 memory.md（上限 1024 B）的字节数、余量与是否超限。' +
+      '当前工作区 AGENTS.md（上限 1024 B）与核心记忆 memory.md（默认上限 2048 B，以当前配置为准）的字节数、余量与是否超限。' +
       '超限时插件会每轮在系统提示里告警，需由模型蒸馏后写回（压缩要语义判断，插件做不了）。',
     parameters: {},
     output: {

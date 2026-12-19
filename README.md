@@ -39,7 +39,7 @@
 |---|---|
 | `~/.dsh/AGENTS.md`（全局） | 4096 B |
 | `<工作区>/AGENTS.md` | 1024 B |
-| 核心记忆 `memory.md` | 1024 B |
+| 核心记忆 `memory.md` | 2048 B |
 
 平时系统提示里**什么都不多出来**（前缀稳定、不破坏缓存）；一旦超限，每轮都会出现告警段，提示先蒸馏再写回。另有 `memory_budget` 工具可随时查字节数/余量，以及一个每 15 分钟复查的离线哨兵（状态变化时记一条日志）。
 
@@ -67,7 +67,7 @@ dsh plugin --profile <p> add npm:dsh-ollama-memory
 | `embedModel` | `qwen3-embedding:0.6b` | 嵌入模型（需已 pull） |
 | `dbPath` / `corePath` | `~/.dsh/ollama-memory/…` | 向量库 / 核心记忆路径 |
 | `topN` | 5 | 检索默认条数 |
-| `coreMaxBytes` | 1024 | 核心记忆字节上限 |
+| `coreMaxBytes` | 2048 | 核心记忆字节上限 |
 | `maxMemories` | 2000 | 活跃条目上限（超出归档最旧） |
 | `dedupThreshold` | 0.95 | 存入去重余弦阈值 |
 | `coreWarnRatio` | 0.8 | 核心记忆水位告警线 |
