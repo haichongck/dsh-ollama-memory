@@ -27,12 +27,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'no
 import { dirname, join } from 'node:path';
 import os from 'node:os';
 import {
-  KIND_WEIGHT,
   encodeVector,
   decodeVector,
   cosine as cosSim,
   queryTerms as coreQueryTerms,
-  finalScore,
+  lexicalScore,
+  backgroundStats,
+  rankCandidates,
   dedupeBySimilarity,
 } from './memcore.js';
 
@@ -70,6 +71,12 @@ export const Config = z.object({
   coreWarnRatio: z.number().default(0.8).volatile(),
   /** 检索时间衰减的半衰期（天）：越旧权重越低。 */
   timeDecayDays: z.number().default(180).volatile(),
+  /** 词法锚点的最低命中率；达到后才算强词法命中（默认 0.4）。 */
+  lexicalMinScore: z.number().default(0.4).volatile(),
+  /** 纯向量候选的相对门槛：余弦高于库背景均值多少个标准差才放行（默认 1.6）。 */
+  vectorMinZ: z.number().default(1.6).volatile(),
+  /** 纯向量候选 top1-top2 的最小余弦间隔（默认 0.015）。 */
+  vectorMinMargin: z.number().default(0.015).volatile(),
   /** 全局指令文件（~/.dsh/AGENTS.md）路径与字节上限；超过只告警、不自动改写。 */
   globalAgentsPath: z.string().default('~/.dsh/AGENTS.md').volatile(),
   globalAgentsMaxBytes: z.natural().default(4096).volatile(),
@@ -211,35 +218,6 @@ function textBlock(text) {
 }
 
 /**
- * 把查询切成可用于 LIKE 的词项（降级检索用）。
- * 英文/数字按分隔符切；纯中文再切二元（「北京路书」→ 北京/京路/路书），
- * 这样「北京路书」也能命中「北京五日路书已交付」。
- */
-function queryTerms(query) {
-  const terms = new Set();
-  for (const raw of String(query).split(/[\s,，、;；:：.。!！?？()（）\[\]【】'"“”‘’]+/)) {
-    if (!raw) continue;
-    if (/^[\u4e00-\u9fff]+$/.test(raw)) {
-      if (raw.length <= 2) terms.add(raw);
-      else for (let i = 0; i < raw.length - 1; i += 1) terms.add(raw.slice(i, i + 2));
-    } else {
-      terms.add(raw.toLowerCase());
-    }
-  }
-  return [...terms].slice(0, 12);
-}
-
-/** 按词项拼 OR 条件：每个词项命中 content 或 tags 任一即可。 */
-function termCondition(query, alias) {
-  const terms = queryTerms(query);
-  if (terms.length === 0) return { sql: '0', params: [] };
-  const parts = terms.map(() => `(content LIKE ? OR tags LIKE ?)`);
-  const params = [];
-  for (const t of terms) { params.push(`%${t}%`, `%${t}%`); }
-  return { sql: parts.join(' OR '), params };
-}
-
-/**
  * 建表 / 迁移。老库只有 (id, content, tags, embedding, created_at)，
  * 新列用 ALTER TABLE 补齐，缺哪补哪，可重复执行。
  */
@@ -298,6 +276,9 @@ export function apply(ctx, config) {
   const dedupThreshold = Math.min(1, Math.max(0, num(config.dedupThreshold, 0.95)));
   const coreWarnRatio = Math.min(1, Math.max(0, num(config.coreWarnRatio, 0.8)));
   const halfLifeDays = Math.max(1, num(config.timeDecayDays, 180));
+  const lexicalMinScore = Math.min(1, Math.max(0, num(config.lexicalMinScore, 0.4)));
+  const vectorMinZ = num(config.vectorMinZ, 1.6);
+  const vectorMinMargin = Math.max(0, num(config.vectorMinMargin, 0.015));
   const globalAgentsPath = expandPath(str(config.globalAgentsPath, '~/.dsh/AGENTS.md'));
   const globalAgentsMaxBytes = nat(config.globalAgentsMaxBytes, 4096);
   const workspaceAgentsMaxBytes = nat(config.workspaceAgentsMaxBytes, 1024);
@@ -357,12 +338,12 @@ export function apply(ctx, config) {
       });
     }
     indexById = new Map(out.map((r) => [r.id, r]));
-    return { version: vecVersion(), rows: out };
+    return { version: vecVersion(), rows: out, stats: backgroundStats(out.map((r) => r.vec)) };
   }
   function ensureIndex() {
     const ver = vecVersion();
     if (!memIndex || memIndex.version !== ver) memIndex = buildIndex();
-    return memIndex.rows;
+    return memIndex;
   }
 
   /** 读取核心记忆，返回内容/字节/水位。 */
@@ -790,10 +771,11 @@ export function apply(ctx, config) {
   // ---------- memory_search ----------
   disposers.push(ctx.tools.register(defineTool({
     name: 'memory_search',
-    description: '按语义检索本机长期记忆：用 Ollama 嵌入模型对查询做向量化，与已存记忆比对后按 ' +
-      '「余弦相似度 × 时间衰减 × 类别权重」排序（约束/决定权重更高，越旧越低）。' +
-      '已作废（被取代/归档）的条目不参与检索。内容里带文件路径的条目会标注是否已过时（文件被改过/被删）。' +
-      '回答涉及用户偏好、历史决定、项目背景的问题前先搜一下。结果含 ok、query、items（id/content/tags/kind/score/createdAt/stale）与 error（失败时）。',
+    description: '检索本机长期记忆（混合检索）：词法精确命中优先，向量只在达到动态置信门槛时作为候选补充；' +
+      '排序综合语义相似度、时间衰减、类别权重与命中热度。没有足够相关结果时返回空并标 abstained，' +
+      '不会硬凑 Top-K。已作废（被取代/归档）的条目不参与检索。' +
+      '内容里带文件路径的条目会标注是否已过时（文件被改过/被删）。' +
+      '回答涉及用户偏好、历史决定、项目背景的问题前先搜一下。结果含 ok、query、abstained、items（id/content/tags/kind/score/createdAt/stale + 可选 matchedBy/similarity/lexicalScore）与 error（失败时）。',
     parameters: {
       query: { type: 'string', required: true, description: '自然语言查询。' },
       limit: { type: 'integer', description: `返回条数，默认 ${String(defaultTopN)}。`, default: defaultTopN },
@@ -807,6 +789,7 @@ export function apply(ctx, config) {
           ok: { type: 'boolean', required: true },
           query: { type: 'string', required: true },
           degraded: { type: 'boolean', description: '嵌入服务不可用，本次退到关键词匹配。', default: false },
+          abstained: { type: 'boolean', description: '没有达到相关性门槛，本次拒答（items 为空）。', default: false },
           items: {
             type: 'array',
             required: true,
@@ -821,6 +804,9 @@ export function apply(ctx, config) {
                 score: { type: 'number', required: true },
                 createdAt: { type: 'string', required: true },
                 stale: { type: 'boolean', required: true },
+                matchedBy: { type: 'string', description: '词法锚点 lexical 或向量候选 vector。' },
+                similarity: { type: 'number', description: '向量余弦相似度（降级模式下可能没有）。' },
+                lexicalScore: { type: 'number', description: '词法命中率 0..1。' },
               },
             },
           },
@@ -835,10 +821,10 @@ export function apply(ctx, config) {
           );
           return textBlock(
             `⚠️ 嵌入服务不可用，已降级为关键词匹配（${value.error}）。\n` +
-            (lines.length ? `与 "${value.query}" 相关的记忆：\n${lines.join('\n')}` : `没有匹配到 "${value.query}"。`)
+            (lines.length ? `与 "${value.query}" 相关的记忆：\n${lines.join('\n')}` : `没有匹配到 "${value.query}" 的关键词。`)
           );
         }
-        if (value.items.length === 0) return textBlock(`未找到与 "${value.query}" 相关的记忆。`);
+        if (value.items.length === 0) return textBlock(`没有找到与 "${value.query}" 足够相关的记忆（低置信度，已拒答）。`);
         const lines = value.items.map((it) =>
           `#${String(it.id)} [${it.score.toFixed(3)}] (${it.kind}${it.stale ? '，产物可能已过时' : ''}) ${it.content}${it.tags ? `（${it.tags}）` : ''}`
         );
@@ -850,6 +836,7 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const limit = Math.max(1, Math.min(args.limit ?? defaultTopN, 50));
       const includeArchived = args.includeArchived === true;
+      const terms = coreQueryTerms(args.query);
       let queryVector;
       try {
         [queryVector] = await embedTexts(baseUrl, model, [args.query], exec.signal);
@@ -857,39 +844,47 @@ export function apply(ctx, config) {
         // 嵌入不可用（Ollama 挂了 / 模型没拉）时降级到关键词匹配，至少还能搜到东西。
         const message = error instanceof Error ? error.message : String(error);
         try {
-          const cond = termCondition(args.query);
-          const base = 'SELECT id, content, tags, created_at, kind, artifact_path, artifact_mtime FROM memories WHERE ';
-          const tail = ' ORDER BY id DESC LIMIT ?';
-          const scope = includeArchived ? '' : 'active = 1 AND superseded_by IS NULL AND ';
-          const rows = cond.sql === '0'
-            ? []
-            : db.prepare(base + scope + '(' + cond.sql + ')' + tail).all(...cond.params, limit);
+          const sql = 'SELECT id, content, tags, created_at, kind, artifact_path, artifact_mtime FROM memories ' +
+            (includeArchived ? '' : 'WHERE active = 1 AND superseded_by IS NULL ') +
+            'ORDER BY id DESC';
+          const rows = db.prepare(sql).all();
+          const picked = rows
+            .map((r) => ({
+              row: r,
+              lexical: lexicalScore(terms, r.content, r.tags),
+            }))
+            .filter((it) => it.lexical >= lexicalMinScore)
+            .sort((a, b) => b.lexical - a.lexical || Number(b.row.id) - Number(a.row.id))
+            .slice(0, limit);
+          const items = picked.map(({ row, lexical }) => ({
+            id: Number(row.id),
+            content: row.content,
+            tags: row.tags,
+            kind: row.kind,
+            score: lexical,
+            createdAt: row.created_at,
+            stale: artifactStale(row),
+            matchedBy: 'lexical',
+            lexicalScore: lexical,
+          }));
           return {
             ok: true,
             query: args.query,
             degraded: true,
+            abstained: items.length === 0,
             error: message,
-            items: rows.map((r) => ({
-              id: Number(r.id),
-              content: r.content,
-              tags: r.tags,
-              kind: r.kind,
-              score: 0,
-              createdAt: r.created_at,
-              stale: artifactStale(r),
-            })),
+            items,
           };
         } catch {
-          return { ok: false, query: args.query, degraded: true, items: [], error: message };
+          return { ok: false, query: args.query, degraded: true, abstained: false, items: [], error: message };
         }
       }
       try {
-        const terms = coreQueryTerms(args.query);
         // 快路径：活跃记忆用内存索引（进程内缓存，写操作后按版本号重建）；
         // includeArchived 是调试/考古用途，走慢路径直接查库。
         const activeIndex = includeArchived ? null : ensureIndex();
         const rows = activeIndex
-          ? activeIndex
+          ? activeIndex.rows
           : db
               .prepare(
                 'SELECT id, content, tags, embedding, vec, created_at, kind, ' +
@@ -923,16 +918,7 @@ export function apply(ctx, config) {
             similarity: sim,
             createdAt: row.createdAt ?? row.created_at,
             stale: artifactStale(row),
-            score: finalScore({
-              similarity: sim,
-              createdAt: row.createdAt ?? row.created_at,
-              kind: row.kind,
-              content: row.content,
-              tags: row.tags,
-              terms,
-              hits: Number(row.hits ?? 0),
-              baseHalfLife: halfLifeDays,
-            }),
+            hits: Number(row.hits ?? 0),
           });
         }
         if (backfill.length) {
@@ -941,8 +927,16 @@ export function apply(ctx, config) {
             for (const b2 of backfill) upd.run(b2.vec, b2.id);
           } catch { /* 回填失败下次再试 */ }
         }
-        scored.sort((x, y) => y.score - x.score);
-        const picked = dedupeBySimilarity(scored, limit, vectors);
+        const stats = activeIndex?.stats ?? backgroundStats([...vectors.values()]);
+        const ranked = rankCandidates(scored, {
+          terms,
+          baseHalfLife: halfLifeDays,
+          stats,
+          lexicalMinScore,
+          vectorMinZ,
+          vectorMinMargin,
+        });
+        const picked = dedupeBySimilarity(ranked.items, limit, vectors);
         if (picked.length) {
           try {
             const bump = db.prepare("UPDATE memories SET hits = hits + 1, last_hit_at = datetime('now') WHERE id = ?");
@@ -953,11 +947,35 @@ export function apply(ctx, config) {
             }
           } catch { /* 计数失败不影响检索 */ }
         }
-        const items = picked.map(({ similarity, ...rest }) => rest);
-        return { ok: true, query: args.query, degraded: false, items };
+        const items = picked.map((it) => ({
+          id: it.id,
+          content: it.content,
+          tags: it.tags,
+          kind: it.kind,
+          score: it.score,
+          createdAt: it.createdAt,
+          stale: it.stale,
+          matchedBy: it.matchedBy,
+          similarity: it.similarity,
+          lexicalScore: it.lexicalScore,
+        }));
+        return {
+          ok: true,
+          query: args.query,
+          degraded: false,
+          abstained: items.length === 0,
+          items,
+        };
       }
       catch (error) {
-        return { ok: false, query: args.query, items: [], error: error instanceof Error ? error.message : String(error) };
+        return {
+          ok: false,
+          query: args.query,
+          degraded: false,
+          abstained: false,
+          items: [],
+          error: error instanceof Error ? error.message : String(error),
+        };
       }
     },
   })));

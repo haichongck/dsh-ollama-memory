@@ -18,10 +18,14 @@
 | 核心记忆 | `~/.dsh/ollama-memory/memory.md` | 称呼、偏好等必须每轮在场的事实，自动注入系统提示；有字节上限，超限拒写并告警 |
 | 向量库 | `~/.dsh/ollama-memory/memory.db`（SQLite） | 项目约定、决定、踩坑、进度；用本机 Ollama 嵌入模型向量化，按需语义检索 |
 
-**检索（v1.3 起）**：混合检索 = 语义余弦 + 0.25×词法命中（中文二元切分），乘按类别的时间衰减（约束 10 年 / 决定 2 年 / 笔记 180 天 / 进度 120 天）与命中热度（log 抑制正反馈），结果按相似度 0.92 去重；向量以 float32 BLOB 存储（比 JSON 文本小 3 倍），活库走进程内索引，2000 条时单次检索约 20–50 ms。实测同一评测集（25 查询）MRR@5 0.433 → 0.87、Recall@5 32% → 80%。
+**检索（v1.4 P0）**：混合检索，但**词法锚点优先、向量降级为候选**。
 
+- 词法命中率达到 `lexicalMinScore`（默认 0.4）的条目是锚点层，永远排在纯向量候选之前；
+- 只有词法没有强命中时，才用库内两两余弦的背景均值/方差计算向量的 z-score，并要求 top1-top2 余弦有足够间隔（`vectorMinZ` / `vectorMinMargin`）；
+- 没有达到门槛时返回空结果并标 `abstained: true`，不再硬凑 Top-K；
+- 词法切词去停用词、英文按完整词边界匹配、`tags` 命中权重略高于正文。
 
-**检索排序** = 余弦相似度 × 时间衰减（半衰期可配）× 类别权重（约束/决定权重更高）。
+排序分 = 余弦相似度 × 时间衰减（约束 10 年 / 决定 2 年 / 笔记 180 天 / 进度 120 天）+ 0.25×词法命中，再乘命中热度（log 抑制正反馈）；结果按相似度 0.92 去重；向量以 float32 BLOB 存储（比 JSON 文本小 3 倍），活库走进程内索引，2000 条时单次检索约 20–50 ms。本地 25 条正例 + 7 条无关负例回归：MRR@5 0.791、Top-1 0.72、Recall@5 0.92、无关查询 7/7 拒答（自建小型评测集，结果随库变化）。
 
 **记忆治理**
 
@@ -72,10 +76,13 @@ dsh plugin --profile <p> add npm:dsh-ollama-memory
 | `dedupThreshold` | 0.95 | 存入去重余弦阈值 |
 | `coreWarnRatio` | 0.8 | 核心记忆水位告警线 |
 | `timeDecayDays` | 180 | 检索时间衰减半衰期（天） |
+| `lexicalMinScore` | 0.4 | 词法锚点最低命中率（低于它不算强词法命中） |
+| `vectorMinZ` | 1.6 | 纯向量候选的 z-score 门槛（相对库内余弦背景） |
+| `vectorMinMargin` | 0.015 | 纯向量候选 top1-top2 的最小余弦间隔 |
 | `globalAgentsPath` / `globalAgentsMaxBytes` | `~/.dsh/AGENTS.md` / `4096` | 全局指令文件路径与字节上限 |
 | `workspaceAgentsPath` / `workspaceAgentsMaxBytes` | 留空则自动枚举工作区 / `1024` | 工作区指令文件路径与字节上限 |
 
-Ollama 不可用时所有工具返回 `{ok:false, error}` 并说明原因，不影响会话本身。
+Ollama 不可用时 `memory_search` 降级为本地关键词检索（结果标 `degraded: true`，同样应用词法门槛）；其他工具返回 `{ok:false, error}` 并说明原因，不影响会话本身。
 
 MIT License.
 
@@ -84,4 +91,4 @@ MIT License.
 > Listed in the [awesome-dsh-plugins](https://github.com/dshworks/awesome-dsh-plugins) registry (row `dsh-ollama-memory`, verified against dsh `0.2.2-rc.5`).
 
 
-Two-layer long-term memory for DeepSeek Harness, fully local: a small **core memory** file (always injected into the system prompt, byte-capped) plus a **SQLite vector store** embedded by a local Ollama model. Retrieval ranks by cosine × time-decay × kind-weight (`constraint`/`decision` weighted higher). Includes save-time dedup, supersede semantics (new entry retires the old one), capacity governance (archive oldest over limit), stale-file detection in memory contents, and an **instruction-file budget sentinel** that watches global/workspace `AGENTS.md` and the core memory against configurable byte caps and raises a per-turn warning only when one is exceeded. Requires Ollama with an embedding model (default `qwen3-embedding:0.6b`) and Node ≥ 22.5. All settings are editable on the plugin card after install. MIT licensed.
+Two-layer long-term memory for DeepSeek Harness, fully local: a small **core memory** file (always injected into the system prompt, byte-capped) plus a **SQLite vector store** embedded by a local Ollama model. Since v1.4, retrieval is lexical-anchor-first: rows with enough lexical hits rank ahead of vector-only candidates; vector candidates must pass a corpus-calibrated z-score and top1-top2 margin gate, otherwise `memory_search` returns `abstained: true` with no rows. Includes stopword filtering, ASCII word-boundary matching, tag weighting, save-time dedup, supersede semantics (new entry retires the old one), capacity governance (archive oldest over limit), stale-file detection, and an **instruction-file budget sentinel** that watches global/workspace `AGENTS.md` and the core memory against configurable byte caps and raises a per-turn warning only when one is exceeded. Requires Ollama with an embedding model (default `qwen3-embedding:0.6b`) and Node ≥ 22.5. All settings are editable on the plugin card after install. MIT licensed.

@@ -1,7 +1,7 @@
 {
   "name": "@haichongck/dsh-ollama-memory",
-  "version": "1.3.3",
-  "description": "两层长期记忆插件：核心记忆文件（每轮注入系统提示）+ 本地向量库（Ollama 嵌入）。含结构化类别、存入去重、容量治理（超限归档）、作废取代、产物指纹过时检测与「相似度×时间衰减×类别权重」检索；v1.2 起内置指令文件体积哨兵（memory_budget 工具 + 超限时每轮自动告警，盯住全局/工作区 AGENTS.md 与核心记忆的字节预算）。",
+  "version": "1.4.0",
+  "description": "两层长期记忆插件：核心记忆文件（每轮注入系统提示）+ 本地向量库（Ollama 嵌入）。v1.4 混合检索：词法锚点优先、向量动态置信门槛与无命中拒答（abstained）；含结构化类别、存入去重、容量治理（超限归档）、作废取代、产物指纹过时检测与指令文件体积哨兵。",
   "license": "MIT",
   "author": "haichongck",
   "repository": {
@@ -33,6 +33,9 @@
   "engines": {
     "node": ">=22.5",
     "dsh": ">=0.2.1 <0.5.0-0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org",
