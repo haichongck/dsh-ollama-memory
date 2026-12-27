@@ -84,11 +84,13 @@ dsh plugin --profile <p> add npm:dsh-ollama-memory
 
 Ollama 不可用时 `memory_search` 降级为本地关键词检索（结果标 `degraded: true`，同样应用词法门槛）；其他工具返回 `{ok:false, error}` 并说明原因，不影响会话本身。
 
+已收录于 [awesome-dsh-plugins](https://github.com/dshworks/awesome-dsh-plugins) 市场索引（条目 `dsh-ollama-memory`），并在 dsh `0.3.0-rc.4` 上复验（[#322](https://github.com/dshworks/awesome-dsh-plugins/pull/322)）。
+
 MIT License.
 
 ## English
 
-> Listed in the [awesome-dsh-plugins](https://github.com/dshworks/awesome-dsh-plugins) registry (row `dsh-ollama-memory`, verified against dsh `0.2.2-rc.5`).
+> Listed in the [awesome-dsh-plugins](https://github.com/dshworks/awesome-dsh-plugins) registry (row `dsh-ollama-memory`, verified against dsh `0.3.0-rc.4`; registry re-check in [#322](https://github.com/dshworks/awesome-dsh-plugins/pull/322)).
 
 
 Two-layer long-term memory for DeepSeek Harness, fully local: a small **core memory** file (always injected into the system prompt, byte-capped) plus a **SQLite vector store** embedded by a local Ollama model. Since v1.4, retrieval is lexical-anchor-first: rows with enough lexical hits rank ahead of vector-only candidates; vector candidates must pass a corpus-calibrated z-score and top1-top2 margin gate, otherwise `memory_search` returns `abstained: true` with no rows. Includes stopword filtering, ASCII word-boundary matching, tag weighting, save-time dedup, supersede semantics (new entry retires the old one), capacity governance (archive oldest over limit), stale-file detection, and an **instruction-file budget sentinel** that watches global/workspace `AGENTS.md` and the core memory against configurable byte caps and raises a per-turn warning only when one is exceeded. Requires Ollama with an embedding model (default `qwen3-embedding:0.6b`) and Node ≥ 22.5. All settings are editable on the plugin card after install. MIT licensed.
